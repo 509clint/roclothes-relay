@@ -1,25 +1,3 @@
-// RoClothes avatar relay — drop-in replacement for https://krulhub.dev/avatar/*
-// Implements exactly what RoClothes_perchance.lua expects:
-//   POST /avatar/publish  {placeId,jobId,userId,displayName,scriptVersion,updatedAt,bundle,tweaks[,pose][,clone]}
-//   GET  /avatar/server?placeId=..&jobId=..&self=..&protocol=2&clones=1[&since=..]  (entries carry pose)
-//   POST /avatar/clonepos {placeId,jobId,userId,pos}
-//   WS   /avatar/ws?placeId=..&jobId=..  hello/welcome/pub/peer/clone/cpos/bye (peer carries pose)
-//   pose = { "Joint|Part": [12 CFrame numbers] } — validated (<=64 joints, finite), stored + forwarded with the avatar.
-//
-// Run: npm install && node server.js   (needs Node 18+, listens on PORT env or 3000)
-// Deploy anywhere Roblox can reach over plain HTTPS/WSS: Render, Fly.io, Railway,
-// a VPS, or your own PC with port-forwarding / cloudflared tunnel.
-// Then in RoClothes_perchance.lua set: RC_SYNC_BASE = "https://YOUR-HOST"
-//
-// Notes:
-// - In-memory rooms (placeId:jobId). Restart clears them; clients re-publish in seconds.
-// - No auth: anyone who knows placeId+jobId can read/write that room. JobIds are
-//   unguessable per Roblox server instance, which is the same privacy the old backend had.
-// - Caps: 50 users/room, 512KB body, idle users pruned after 60 min (long grace
-//   so a dropped connection never wipes outfits; leavers may linger that long).
-// - WS heartbeat {t:"tick"} every 25s keeps clients' ~70s silence-detector and any
-//   proxy/tunnel idle timeout happy. The script ignores unknown message types.
-
 const http = require("http");
 const { WebSocketServer } = require("ws");
 
@@ -110,10 +88,6 @@ setInterval(() => {
   for (const [key, room] of rooms) pruneRoom(key, room);
 }, 15000);
 
-// Heartbeat: a tiny server->client frame every 25s so clients never hit their
-// ~70s receive-silence timeout during long idle stretches, and so proxies /
-// tunnels with idle limits keep the socket open. The script updates its
-// last-receive clock on any message and ignores unknown types.
 setInterval(() => {
   let msg = null;
   for (const room of rooms.values()) {
@@ -155,7 +129,6 @@ function broadcast(room, msg, except) {
   }
 }
 
-// ---------- HTTP ----------
 async function handlePublish(req, res) {
   let raw;
   try { raw = await readBody(req); } catch (e) { return json(res, 413, { ok: false, error: "too_large" }); }
@@ -186,12 +159,10 @@ async function handlePublish(req, res) {
   rec.lastSeen = nowMs();
   rec.seq = room.seq;
   if (m.clone && typeof m.clone === "object") {
-    // clone publish shares the same endpoint (slot inside clone object)
     const slot = Number(m.clone.slot);
     if (Number.isSafeInteger(slot) && slot >= 1 && slot <= 8) {
       if (m.clone.remove) rec.clones.delete(slot);
       else rec.clones.set(slot, { slot, name: String(m.clone.name || "").slice(0, 32), cf: m.clone.cf, pose: m.clone.pose });
-      // keep avatar bundle too if provided
       if (m.bundle !== undefined) rec.bundle = m.bundle;
       if (m.pose !== undefined) rec.pose = m.pose;
       if (m.tweaks !== undefined) rec.tweaks = m.tweaks;
@@ -217,7 +188,6 @@ function handlePoll(url, res) {
   const room = getRoom(key);
   const since = sinceRaw === null ? null : Number(sinceRaw);
   const now = nowMs();
-  // touch self so idle pruning sees pollers as alive
   if (validUserId(selfId) && room.users.has(selfId)) room.users.get(selfId).lastSeen = now;
   const present = presentIds(room);
   const entries = entriesFor(room, Number.isFinite(since) ? since : null).filter((e) => e.userId !== selfId);
@@ -256,10 +226,7 @@ async function handleClonePos(req, res) {
   return json(res, 200, { ok: true });
 }
 
-// ---------- Public live board (dripsync.edgeone.dev is a static page that reads this) ----------
-// POST /board/presence {userId, name, fit} — lightweight opt-in heartbeat, separate from avatar sync
-// GET  /board/presence -> { ok, count, users: [{name, fit, seen}] } (no userIds ever leave)
-const board = new Map(); // userId -> { name, fit, lastSeen }
+const board = new Map();
 const BOARD_MAX = 500, BOARD_TTL_MS = 10 * 60 * 1000;
 setInterval(() => {
   const now = nowMs();
@@ -342,10 +309,8 @@ async function handleBoardPost(req, res) {
   });
   return json(res, 200, { ok: true });
 }
-// ---------- Asset proxy (assetdelivery.roblox.com has no browser CORS; the static
-// board page loads catalog meshes/textures through here instead) ----------
-// GET /asset?id=123 -> bytes with CORS. Small LRU-ish cache, 8MB cap per asset.
-const assetCache = new Map(); // id -> { data: Buffer, type, at }
+
+const assetCache = new Map();
 const ASSET_MAX = 8 * 1024 * 1024, ASSET_CACHE_N = 200, ASSET_TTL_MS = 6 * 3600 * 1000;
 function serveAsset(res, hit) {
   res.writeHead(200, {
@@ -416,7 +381,7 @@ const server = http.createServer(async (req, res) => {
   }
 });
 
-// ---------- WebSocket (same rooms, realtime path) ----------
+
 const wss = new WebSocketServer({ server, path: "/avatar/ws" });
 wss.on("connection", (ws, req) => {
   let roomKey = null, room = null, userId = null, displayName = "", welcomed = false;
@@ -450,7 +415,6 @@ wss.on("connection", (ws, req) => {
       userId = Number(m.userId);
       displayName = typeof m.displayName === "string" ? m.displayName.slice(0, 40) : "";
       room.ws.add(ws);
-      // ensure user record exists so polling peers see us even before first pub
       let rec = room.users.get(userId);
       if (!rec) { room.seq += 1; rec = { userId, clones: new Map(), seq: room.seq }; room.users.set(userId, rec); }
       rec.displayName = displayName;
@@ -533,9 +497,7 @@ wss.on("connection", (ws, req) => {
   });
   ws.on("close", () => {
     try { if (room) room.ws.delete(ws); } catch (e) {}
-    // keep avatar data for HTTP pollers for a bit; only broadcast leave if we had welcomed
     if (room && welcomed && userId !== null) {
-      // mark lastSeen now; prune job will tombstone + broadcast if they don't come back
       const rec = room.users.get(userId);
       if (rec) rec.lastSeen = nowMs();
     }
